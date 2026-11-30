@@ -2,9 +2,11 @@ import { cache } from './db'
 import { typedQuantityDelta } from './quantity'
 import { supabase } from './supabase'
 import { uuid } from './uuid'
+import { sectionsToCache } from './sectionSync'
 import type { Item, ItemFields, Mutation } from './types'
 
-const COLS = 'id, org_id, part_number, brand, barcode, name, quantity, target_quantity, location, notes, updated_at'
+const BASE_COLS = 'id, org_id, part_number, brand, barcode, name, quantity, target_quantity, location, notes, updated_at'
+const COLS = `${BASE_COLS}, section_id, sort_order`
 
 /** Apply a mutation to the local cache immediately (optimistic). */
 export async function applyLocal(m: Mutation) {
@@ -60,8 +62,9 @@ export async function saveItemEdit(
 async function send(m: Mutation) {
   switch (m.kind) {
     case 'insert': {
-      const { updated_at: _u, ...row } = m.item
-      void _u
+      // Position/section are server-assigned (new items go to the end of "not in a section").
+      const { updated_at: _u, section_id: _s, sort_order: _o, ...row } = m.item
+      void _u; void _s; void _o
       const { error } = await supabase.from('items').upsert(row, { onConflict: 'id', ignoreDuplicates: true })
       if (error) throw error
       return
@@ -171,12 +174,29 @@ export async function retryFailed(): Promise<void> {
 
 /** Replace the cache for an org with server truth, then re-apply any still-pending local mutations. */
 export async function pullOrg(org_id: string): Promise<void> {
-  const { data, error } = await supabase.from('items').select(COLS).eq('org_id', org_id).order('name')
+  const fetchItems = async (cols: string) => {
+    const { data, error } = await supabase.from('items').select(cols).eq('org_id', org_id).order('name')
+    return { data: data as unknown[] | null, error }
+  }
+  let res = await fetchItems(COLS)
+  let hasSectionCols = true
+  // Database without the sections migration yet: fall back to the old columns (list keeps name order).
+  if (res.error?.code === '42703') { res = await fetchItems(BASE_COLS); hasSectionCols = false }
+  const { data, error } = res
   if (error) throw error
+  const sec = hasSectionCols
+    ? await supabase.from('item_sections').select('id, org_id, name, sort_order').eq('org_id', org_id)
+    : { data: null, error: null }
+  if (sec.error) console.warn('sections pull failed; keeping cached sections', sec.error)
+  const sections = sectionsToCache(sec, hasSectionCols)   // null = keep cached sections (transient failure)
   const pending = await cache.outbox.where('org_id').equals(org_id).sortBy('seq')
-  await cache.transaction('rw', cache.items, async () => {
+  await cache.transaction('rw', cache.items, cache.sections, async () => {
     await cache.items.where('org_id').equals(org_id).delete()
-    await cache.items.bulkPut((data ?? []) as Item[])
+    await cache.items.bulkPut((data ?? []) as unknown as Item[])
+    if (sections) {
+      await cache.sections.where('org_id').equals(org_id).delete()
+      await cache.sections.bulkPut(sections)
+    }
   })
   for (const p of pending) await applyLocal(p.mutation)
   notify()
@@ -191,8 +211,8 @@ const ORG_KEY = 'inventory.currentOrg'
 
 /** Remove every locally stored trace of the session: cached items, outbox, orgs, saved org. */
 export async function wipeLocalData() {
-  try { await cache.transaction('rw', cache.items, cache.outbox, cache.meta, async () => {
-    await Promise.all([cache.items.clear(), cache.outbox.clear(), cache.meta.clear()])
+  try { await cache.transaction('rw', cache.items, cache.outbox, cache.meta, cache.sections, async () => {
+    await Promise.all([cache.items.clear(), cache.outbox.clear(), cache.meta.clear(), cache.sections.clear()])
   }) } catch (e) { console.warn('wipe failed', e) }
   localStorage.removeItem(ORG_KEY)
 }
@@ -223,4 +243,34 @@ export function startAutoSync(getOrg: () => string | null) {
   window.addEventListener('online', run)
   const t = window.setInterval(run, 60_000)
   return () => { window.removeEventListener('online', run); window.clearInterval(t) }
+}
+
+/**
+ * Owner/admin list arrangement. Online only and never queued: the server checks the role on every call
+ * (members get 42501), and the result is pulled straight back so every device shows the same order.
+ */
+export type OrganizeAction =
+  | { kind: 'create_section'; org_id: string; name: string }
+  | { kind: 'rename_section'; id: string; name: string }
+  | { kind: 'delete_section'; id: string }
+  | { kind: 'move_section'; id: string; direction: -1 | 1 }
+  | { kind: 'move_item'; id: string; direction: -1 | 1 }
+  | { kind: 'set_item_section'; id: string; section_id: string | null }
+
+export async function organize(org_id: string, a: OrganizeAction): Promise<void> {
+  if (!navigator.onLine) throw new Error('Organizing the list needs a connection.')
+  const call = (() => {
+    switch (a.kind) {
+      case 'create_section': return supabase.rpc('create_item_section', { p_org_id: a.org_id, p_name: a.name })
+      case 'rename_section': return supabase.rpc('rename_item_section', { p_section_id: a.id, p_name: a.name })
+      case 'delete_section': return supabase.rpc('delete_item_section', { p_section_id: a.id })
+      case 'move_section': return supabase.rpc('move_item_section', { p_section_id: a.id, p_direction: a.direction })
+      case 'move_item': return supabase.rpc('move_item', { p_item_id: a.id, p_direction: a.direction })
+      case 'set_item_section': return supabase.rpc('set_item_section', { p_item_id: a.id, p_section_id: a.section_id })
+    }
+  })()
+  const { error } = await call
+  if (error) throw error
+  await flushOutbox()
+  await pullOrg(org_id)
 }

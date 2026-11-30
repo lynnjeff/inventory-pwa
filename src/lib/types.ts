@@ -14,7 +14,13 @@ export interface Item {
   location: string | null
   notes: string | null
   updated_at: string
+  /** Admin-chosen section (null = not in a section). Set only by owner/admin RPCs. */
+  section_id?: string | null
+  /** Admin-chosen position within its section. Never derived from quantity. */
+  sort_order?: number
 }
+
+export interface Section { id: string; org_id: string; name: string; sort_order: number }
 
 export type ItemFields = Pick<Item, 'barcode' | 'part_number' | 'brand' | 'name' | 'quantity' | 'target_quantity' | 'location' | 'notes'>
 
