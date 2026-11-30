@@ -3,8 +3,8 @@ import type { Session } from '@supabase/supabase-js'
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { cache } from './db'
 import { supabase } from './supabase'
-import { adoptUser, enqueue, flushOutbox, listSyncErrors, mutationItemId, onSyncChange, pendingCount, pullOrg, retryFailed, saveItemEdit, startAutoSync, wipeLocalData } from './sync'
-import type { Item, ItemFields, Org, OutboxEntry } from './types'
+import { adoptUser, enqueue, flushOutbox, listSyncErrors, mutationItemId, onSyncChange, organize as runOrganize, pendingCount, pullOrg, retryFailed, saveItemEdit, startAutoSync, wipeLocalData, type OrganizeAction } from './sync'
+import type { Item, ItemFields, Org, OutboxEntry, Section } from './types'
 import { uuid } from './uuid'
 
 interface Ctx {
@@ -16,6 +16,10 @@ interface Ctx {
   refreshOrgs: () => Promise<void>
   createOrg: (name: string) => Promise<Org>
   items: Item[]
+  sections: Section[]
+  /** Owner or admin of the current org: may arrange sections and item order. */
+  canOrganize: boolean
+  organize: (a: OrganizeAction) => Promise<void>
   loading: boolean
   online: boolean
   pending: number
@@ -40,6 +44,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [orgs, setOrgs] = useState<Org[]>([])
   const [orgId, setOrgIdState] = useState<string | null>(() => localStorage.getItem(ORG_KEY))
   const [items, setItems] = useState<Item[]>([])
+  const [sections, setSections] = useState<Section[]>([])
   const [loading, setLoading] = useState(true)
   const [online, setOnline] = useState(navigator.onLine)
   const [pending, setPending] = useState(0)
@@ -54,7 +59,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
       if (event === 'SIGNED_OUT') {
         // Any sign-out (button, expired refresh token, other tab) clears local data.
         void wipeLocalData()
-        setOrgs([]); setOrgIdState(null); setItems([])
+        setOrgs([]); setOrgIdState(null); setItems([]); setSections([])
       }
       if (next?.user) void adoptUser(next.user.id)
       setSession(next)
@@ -110,6 +115,13 @@ export function AppProvider({ children }: { children: ReactNode }) {
     return () => sub.unsubscribe()
   }, [orgId])
 
+  useEffect(() => {
+    if (!orgId) { setSections([]); return }
+    const sub = liveQuery(() => cache.sections.where('org_id').equals(orgId).toArray())
+      .subscribe({ next: setSections, error: console.error })
+    return () => sub.unsubscribe()
+  }, [orgId])
+
   // Pull on org change, realtime updates, auto-sync on reconnect
   useEffect(() => {
     if (!session || !orgId) return
@@ -137,11 +149,17 @@ export function AppProvider({ children }: { children: ReactNode }) {
       setOrgId(o.id)
       return { id: o.id, name: o.name, role: 'owner' }
     },
-    items, loading, online, pending, syncErrors,
+    items, sections, loading, online, pending, syncErrors,
+    canOrganize: org?.role === 'owner' || org?.role === 'admin',
+    organize: async (a) => { await runOrganize(requireOrg(), a) },
     unsavedItemIds: [...new Set(syncErrors.map((entry) => mutationItemId(entry.mutation)).filter((id): id is string => Boolean(id)))],
     retrySync: async () => { await retryFailed() },
     addItem: async (f) => {
-      const item: Item = { id: uuid(), org_id: requireOrg(), updated_at: new Date().toISOString(), ...f }
+      const org_id = requireOrg()
+      // Shown at the end of "not in a section" until the server confirms its position.
+      const last = await cache.items.where('org_id').equals(org_id).filter((i) => !i.section_id).toArray()
+      const sort_order = last.reduce((m, i) => Math.max(m, i.sort_order ?? -1), -1) + 1
+      const item: Item = { id: uuid(), org_id, updated_at: new Date().toISOString(), ...f, section_id: null, sort_order }
       await enqueue(item.org_id, { kind: 'insert', item })
       return item
     },

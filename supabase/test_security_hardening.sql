@@ -22,10 +22,8 @@ begin
   -- as A3 (member of A)
   perform set_config('request.jwt.claims', json_build_object('sub',ua3,'email','a3@test.invalid','role','authenticated')::text, true);
   set local role authenticated;
-  update public.items set quantity = 999 where id = ia;
-  reset role; select quantity into q from public.items where id=ia;
-  res := res || case when q=3 then 'T2 ok direct qty update ignored;' else 'T2 FAIL qty='||q||';' end;
-  set local role authenticated;
+  begin update public.items set quantity = 999 where id = ia; res := res||'T2 FAIL direct qty update allowed;';
+  exception when insufficient_privilege then res := res||'T2 ok direct qty update denied;'; end;
   begin update public.items set org_id = ob where id = ia; res := res||'T3 FAIL org_id moved;'; exception when insufficient_privilege then res := res||'T3 ok org_id locked;'; end;
   update public.items set name='renamed', target_quantity=12 where id=ia; get diagnostics n = row_count;
   res := res || case when n=1 then 'T4 ok edit name/target works;' else 'T4 FAIL;' end;
@@ -39,8 +37,9 @@ begin
   select count(*) into n from public.stock_events where item_id=ia;
   res := res || case when q=8 and n=1 then 'T5 ok adjust applied once with same key;' else 'T5 FAIL q='||q||' n='||n||';' end;
   set local role authenticated;
-  perform public.adjust_quantity(ia, 1);   -- legacy 2-arg call
-  begin perform public.adjust_quantity(ia, 100001); res := res||'T5b FAIL cap;'; exception when numeric_value_out_of_range then res := res||'T5b ok delta cap;'; end;
+  begin perform public.adjust_quantity(ia, 1); res := res||'T5a FAIL keyless call accepted;';
+  exception when sqlstate '22004' then res := res||'T5a ok keyless call rejected;'; end;
+  begin perform public.adjust_quantity(ia, 100001, null, null, gen_random_uuid()); res := res||'T5b FAIL cap;'; exception when numeric_value_out_of_range then res := res||'T5b ok delta cap;'; end;
   -- mark_order_received
   select public.mark_order_received(oa) into n;
   reset role; select quantity into q from public.items where id=ia; select quantity into procedure_dummy from public.items where id=ia2;
@@ -52,7 +51,7 @@ begin
   update public.items set name='hacked' where id=ib; get diagnostics n = row_count;
   res := res || case when n=0 then 'T7b ok cannot update B item;' else 'T7b FAIL;' end;
   begin insert into public.items (org_id,name) values (ob,'x'); res := res||'T7c FAIL insert into B;'; exception when insufficient_privilege then res := res||'T7c ok cannot insert into B;'; end;
-  begin perform public.adjust_quantity(ib, 1); res := res||'T7d FAIL adjust B item;'; exception when no_data_found or sqlstate 'P0002' then res := res||'T7d ok cannot adjust B item;'; end;
+  begin perform public.adjust_quantity(ib, 1, null, null, gen_random_uuid()); res := res||'T7d FAIL adjust B item;'; exception when no_data_found or sqlstate 'P0002' then res := res||'T7d ok cannot adjust B item;'; end;
   begin perform public.mark_order_received(ob); res := res||'T7e FAIL mark B;'; exception when insufficient_privilege then res := res||'T7e ok cannot mark B received;'; end;
   select count(*) into n from public.org_members where org_id=ob;
   select count(*) into q from public.stock_events where org_id=ob;
